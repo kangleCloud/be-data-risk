@@ -31,6 +31,10 @@ __pycache__/
 .pytype/
 .hypothesis/
 
+# Local tests
+test/
+tests/
+
 # Virtual environments
 .venv/
 venv/
