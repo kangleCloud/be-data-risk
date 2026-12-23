@@ -1,11 +1,11 @@
 {
   "synthetic": true,
-  "note": "Python-side proposal only; field/value freeze still requires main coordination. No real host, credential or data.",
+  "note": "Synthetic LOCAL resource and HTTP samples.",
   "resourceSample": {
     "schemaVersion": 2,
     "targetId": "1",
     "collectorId": "collector-a",
-    "configVersion": "",
+    "configVersion": "646c19373ac9e27e972c8e3bdf6554c4c10d23006c1abec3407cbff80c4ab71f",
     "sampledTime": "2026-11-16T13:00:00.000+08:00",
     "status": "PARTIAL",
     "cpuPercent": null,
