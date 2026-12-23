@@ -15,7 +15,7 @@ from risk.monitor_config import (CONFIG_KEY, INITIALIZED_FIELD, MonitorConfig, M
 from risk.parsing import PrivacyPolicy
 from risk.protocol import validate_record
 from risk.redis_keys import key_segment
-from risk.resources import MetricsSnapshot, ResourceScheduler, ResourceStore
+from risk.resources import MetricsSnapshot, ResourceScheduler, ResourceStore, build_sample
 from risk.service import Collector
 from risk.ssh import SshBindingError, decrypt_binding
 from risk.storage import HTTP_QUEUE, RedisStore
@@ -79,8 +79,20 @@ class MonitorContractTest(unittest.TestCase):
         with patch('risk.monitor.decrypt_binding', side_effect=AssertionError('local must not decrypt')):
             sample, failure = scheduler.sample_target(local)
         self.assertIsNone(failure)
-        self.assertEqual(json.loads(sample.body)['configVersion'], '')
+        self.assertEqual(json.loads(sample.body)['configVersion'],
+                         '646c19373ac9e27e972c8e3bdf6554c4c10d23006c1abec3407cbff80c4ab71f')
         scheduler.close()
+
+    def test_resource_identity_tracks_endpoint_only(self):
+        def version(connection):
+            target = MonitorTarget('8', 'REMOTE', True, 'c', 30, connection)
+            sample = build_sample(target, 'c', '2026-11-19T12:00:00.000+08:00', MetricsSnapshot())
+            return json.loads(sample.body)['configVersion']
+
+        expected = '3c81eab486a35ed68eeb66b9bf59cc890794521d494fd446a7c418f0514704e9'
+        self.assertEqual(version(TargetConnection('a.example', 22, 'monitor', None)), expected)
+        self.assertEqual(version(TargetConnection('a.example', 22, 'other', self.connection.password_ciphertext)), expected)
+        self.assertNotEqual(version(TargetConnection('a.example', 2222, 'monitor', None)), expected)
 
     def test_refresh_compares_targets_and_ignores_initialization_timestamp(self):
         with fakeredis.FakeRedis(decode_responses=True) as client:
@@ -157,23 +169,27 @@ class MonitorContractTest(unittest.TestCase):
 
     def test_target_change_discards_old_inflight_sample(self):
         with fakeredis.FakeRedis(decode_responses=True) as client:
-            original = MonitorTarget('1', 'LOCAL', True, 'c', 30, None)
-            edited = MonitorTarget('1', 'LOCAL', True, 'c', 60, None)
-            probe = type('Local', (), {'snapshot': lambda self: MetricsSnapshot(memory_used=1, memory_total=2)})()
-            scheduler = ResourceScheduler(ResourceStore(client), 'c', [original], local_probe=probe, asynchronous=True)
-            key = 'risk:monitor:resource:current:1'
+            original = MonitorTarget('8', 'REMOTE', True, 'c', 30, TargetConnection('a.example', 22, 'monitor', None))
+            edited = MonitorTarget('8', 'REMOTE', True, 'c', 30, TargetConnection('b.example', 22, 'monitor', None))
+            probe = type('Remote', (), {'snapshot': lambda self: MetricsSnapshot(memory_used=1, memory_total=2)})()
+            scheduler = ResourceScheduler(ResourceStore(client), 'c', [original],
+                                          remote_probe_factory=lambda target: probe, asynchronous=True)
+            key = 'risk:monitor:resource:current:8'
             try:
                 scheduler.tick()
                 scheduler.update_config([edited])
-                scheduler.inflight['1'][1].result(timeout=3)
+                scheduler.inflight['8'][1].result(timeout=3)
                 scheduler.tick()
                 self.assertIsNone(client.get(key))
 
                 # Republishing identical settings leaves this new sample valid.
-                scheduler.update_config([MonitorTarget('1', 'LOCAL', True, 'c', 60, None)])
-                scheduler.inflight['1'][1].result(timeout=3)
+                scheduler.update_config([edited])
+                scheduler.inflight['8'][1].result(timeout=3)
                 scheduler.tick()
-                self.assertEqual(json.loads(client.get(key))['memoryUsedBytes'], '1')
+                sample = json.loads(client.get(key))
+                self.assertEqual(sample['memoryUsedBytes'], '1')
+                self.assertEqual(sample['configVersion'],
+                                 'c1f48250557a0458707becd00753da1c2bc39dc74041ed5b6c014e4ac0eae129')
             finally:
                 scheduler.close()
 

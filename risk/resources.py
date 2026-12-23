@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+import hashlib
 import json
 import os
 import re
@@ -232,6 +233,7 @@ def _integer_text(value):
 class Sample:
     target_id: str
     body: str
+    status: str
 
 
 def build_sample(target, collector_id, sampled_time, snapshot, previous=None, elapsed=None,
@@ -295,9 +297,11 @@ def build_sample(target, collector_id, sampled_time, snapshot, previous=None, el
 
     present = [cpu, memory_used, memory_total, disk_used, disk_total, receive, transmit, load1, uptime]
     status = 'FAILED' if not any(value is not None for value in present) else ('PARTIAL' if reasons else 'SUCCEEDED')
+    endpoint = 'LOCAL' if target.local else f'REMOTE\n{target.connection.host}\n{target.connection.port}'
     body = {
         'schemaVersion': 2, 'targetId': target.target_id,
-        'collectorId': collector_id, 'configVersion': '', 'sampledTime': sampled_time, 'writtenTimeMillis': '0',
+        'collectorId': collector_id, 'configVersion': hashlib.sha256(endpoint.encode('utf-8')).hexdigest(),
+        'sampledTime': sampled_time, 'writtenTimeMillis': '0',
         'status': status, 'cpuPercent': cpu,
         'memoryUsedBytes': memory_used, 'memoryTotalBytes': memory_total,
         'diskUsedBytes': disk_used, 'diskTotalBytes': disk_total,
@@ -305,7 +309,7 @@ def build_sample(target, collector_id, sampled_time, snapshot, previous=None, el
         'load1': load1, 'uptimeSeconds': uptime, 'unavailableReasons': reasons,
     }
     validate_sample(body)
-    return Sample(target.target_id, canonical(body).decode())
+    return Sample(target.target_id, canonical(body).decode(), status)
 
 
 def validate_sample(body):
@@ -342,7 +346,7 @@ class ResourceStore:
 class ResourceScheduler:
     def __init__(self, store, collector_id, targets, *, clock=None,
                  monotonic=time.monotonic, local_probe=None, remote_probe_factory=None, diagnostic=None,
-                 asynchronous=False, max_workers=4):
+                 asynchronous=False, max_workers=4, on_sample=None):
         self.store = store
         self.collector_id = collector_id
         self.clock = clock or (lambda: datetime.now(SHANGHAI).isoformat(timespec='milliseconds'))
@@ -350,6 +354,7 @@ class ResourceScheduler:
         self.local_probe = local_probe or LocalProbe()
         self.remote_probe_factory = remote_probe_factory
         self.diagnostic = diagnostic or (lambda value: None)
+        self.on_sample = on_sample
         self.targets, self.next_due, self.previous = {}, {}, {}
         self.executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix='risk-resource') if asynchronous else None
         self.max_workers = max_workers
@@ -399,12 +404,16 @@ class ResourceScheduler:
                             snapshot, previous, elapsed), None
 
     def _deliver(self, target, sample, failure):
+        write_error = None
         if failure:
             self.diagnostic({'code': failure, 'collectorId': self.collector_id, 'targetId': target.target_id})
         try:
             self.store.publish(sample, target.interval_seconds)
         except StorageError as exc:
+            write_error = exc.code
             self.diagnostic({'code': exc.code, 'collectorId': self.collector_id, 'targetId': target.target_id})
+        if self.on_sample:
+            self.on_sample(target.target_id, sample.status, failure, write_error)
         self.next_due[target.target_id] = self.monotonic() + target.interval_seconds
 
     def tick(self):

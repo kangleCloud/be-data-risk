@@ -38,7 +38,8 @@ class SourceState:
 
 
 class Collector:
-    def __init__(self, store, config, clock=now_iso, monotonic=time.monotonic, diagnostic=None, geo=None):
+    def __init__(self, store, config, clock=now_iso, monotonic=time.monotonic, diagnostic=None, geo=None,
+                 on_batch=None):
         self.store, self.config = store, config
         self.geo = geo
         self.stage_limit = 100
@@ -47,6 +48,7 @@ class Collector:
         self.last_event = ''
         self.last_heartbeat = None
         self.diagnostic = diagnostic or (lambda value: None)
+        self.on_batch = on_batch
         self.qps_clean_since = None
         self.qps_last_tick = None
         self.qps_last_ready = None
@@ -82,6 +84,8 @@ class Collector:
             self.diagnostic({'code': 'HTTP_QUEUE_DELIVERY_UNCERTAIN', 'sourceId': source.alias,
                              'recordCount': len(records)})
         state.durable_checkpoint = state.end_checkpoint
+        if self.on_batch:
+            self.on_batch(sum(int(row['requestCount']) for row in state.rows.values()), len(records))
         self.last_event = max(self.last_event, state.last_event)
         for reason, info in state.diagnostics.items():
             self.diagnostic({'code': reason, 'sourceId': source.alias, **info})

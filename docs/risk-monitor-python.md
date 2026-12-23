@@ -11,6 +11,15 @@ Python 读取 Nginx 完成日志，发布分钟统计和实时 QPS 计数；按 
 
 `python -m risk --check-config <配置文件>` 仅验证配置结构，成功输出 `CONFIG_OK`。`--config <配置文件> --once` 读取当前完整日志并执行一轮资源采集，然后退出。
 
+### 查看服务日志
+
+使用样例单元时，执行 `tail -n 50 -F /data/logs/be-data-risk/service.log` 查看最近记录并跟踪新日志。运行事件每行一条 JSON，带北京时间、级别、采集器 ID 和事件码。无需新增配置。
+
+- 首次成功写入 Redis 心跳后记录 `REDIS_CONNECTED`。正常启动还会记录 `CONFIG_SYNCED` 和 `SERVICE_STARTED`。若配置尚未初始化，启动事件的 `configState` 为 `UNAVAILABLE`，本地日志采集仍可运行。已初始化且 `targetCount=0` 表示当前采集器没有启用的资源目标。
+- 后续仅在本采集器的目标配置变化时记录 `CONFIG_SYNCED`。同步失败时查看 `CONFIG_UNAVAILABLE` 或 `CONFIG_INVALID`，`STALE` 表示继续使用上次有效配置。即使配置内容未变，重新读到有效配置也会记录 `CONFIG_RECOVERED`。
+- 约每 5 分钟输出一条 `COLLECTION_SUMMARY`，空闲时也输出。按检查点完成时间统计本周期处理的请求数 `httpRequests` 和聚合行数 `httpRows`，两者均不代表历史队列的最终入库量。`samples` 区分成功、部分可用和失败，首次采样缺少速率基线时可能为 `PARTIAL`。资源写入失败单列为 `sampleWriteErrors`。
+- 同一环节、同一目标的持续故障仅在首次出现或错误码变化时告警。主循环 Redis 心跳写入恢复、资源探测恢复和资源写入恢复分别记录 `REDIS_RECOVERED`、`RESOURCE_PROBE_RECOVERED` 和 `RESOURCE_WRITE_RECOVERED`。摘要中的 `activeErrors` 统计仍未恢复的故障，`suppressed` 为合并的重复日志条数。日志质量告警按来源和错误码每周期最多输出一次，累计数量见 `warnings`。
+
 ### Nginx 和地域
 
 - 单日志源配置稳定的 `SOURCE_ID` 和日志绝对路径 `SOURCE_LOG_PATH`。多源用 `SOURCES` 声明各自的 `alias` 和 `path`。日志采集随本机配置启动，资源目标的启停独立生效。参考 [Nginx 日志格式样例](../examples/nginx-risk.conf.example)。
@@ -23,6 +32,8 @@ Python 读取 Nginx 完成日志，发布分钟统计和实时 QPS 计数；按 
 LOCAL 使用本机采样，直接读取资源。REMOTE 使用 Java 下发的 SM4 密文，在采样时按原有 `Sm4Utils` 的 ECB/PKCS5Padding 格式解密。私有 `SM4_KEY` 填写 Java 所用 16 字节 UTF-8 密钥的 Base64 表示。密码认证需安装 `sshpass`，并通过可信渠道核对主机公钥后登记到服务账号的 `~/.ssh/known_hosts`。SSH 严格校验主机公钥，通过文件描述符传递密码，只执行固定的只读命令。旧私有配置中的 `SSH_SERVERS`／`sshServers` 应移除。
 
 资源样本按目标覆盖写入 `risk:monitor:resource:current:{targetId}` 并设置 TTL。缺失字段为 null，按 CPU、内存、磁盘、网络、负载和运行时长分组给出诊断。首次采样及计数器回退时，网络速率等待下一次可比较采样。
+
+资源样本的 `configVersion` 是采集端点的 SHA-256 摘要，使用 UTF-8 编码和小写十六进制。LOCAL 输入为 `LOCAL`，REMOTE 输入为 `REMOTE\n主机原文\n十进制端口`，用两个换行符分隔。名称、凭据和采集周期不参与计算。Java 同时核对目标 ID、采集器 ID 和端点摘要，切换主机后旧样本暂不可用，直到收到新主机的样本。
 
 ## 写入和恢复
 

@@ -12,6 +12,7 @@ from .monitor_config import MonitorConfigSync, MonitorConfigError
 from .parsing import SHANGHAI
 from .redis_keys import key_segment
 from .resources import ProbeFailure, RemoteProbe, ResourceScheduler, ResourceStore
+from .runtime_log import RuntimeLog
 from .service import Collector
 from .ssh import SshBindingError, SshRunner, decrypt_binding
 from .storage import RedisStore, StorageError
@@ -53,33 +54,33 @@ class MonitorRuntime:
         self.geo = geo
         self.clock = clock or (lambda: datetime.now(SHANGHAI).isoformat(timespec='milliseconds'))
         self.monotonic = monotonic
-        self.diagnostic = diagnostic or (lambda value: None)
+        self.log = RuntimeLog(config.collector_id, diagnostic or (lambda value: None),
+                              self.clock, monotonic)
         self.sleep = sleep
         self.local_probe = local_probe
         self.collector = None
         self.resources = None
         self.local_signature = None
         self.pending_plan = None
-        self.last_sync_error = None
         self.last_status = None
         self.last_status_time = None
         self.config_applied = False
         self.applied_sources = ()
         self.apply_error = None
 
+    def _config_state(self):
+        if not self.config_applied:
+            return 'UNAVAILABLE'
+        if self.sync.status.stale or self.apply_error or self.pending_plan is not None:
+            return 'STALE'
+        return 'APPLIED'
+
     def _publish_status(self, force=False):
         from redis.exceptions import RedisError
-        status = self.sync.status
-        config_error = self.apply_error or status.error
-        if not self.config_applied:
-            state = 'UNAVAILABLE'
-        elif status.stale or self.apply_error or self.pending_plan is not None:
-            state = 'STALE'
-        else:
-            state = 'APPLIED'
+        config_error = self.apply_error or self.sync.status.error
         value = {'schemaVersion': 2, 'collectorId': self.config.collector_id,
                  'updatedTimeMillis': '0',
-                 'configState': state, 'appliedConfigVersion': '',
+                 'configState': self._config_state(), 'appliedConfigVersion': '',
                  'observedConfigVersion': '', 'configError': config_error,
                  'sources': [{'sourceId': source,
                               'coverageFromMillis': None, 'coverageThroughMillis': None,
@@ -97,14 +98,19 @@ class MonitorRuntime:
             raise StorageError('REDIS_UNAVAILABLE') from None
         self.last_status = body
         self.last_status_time = now
+        self.log.transition('REDIS', None)
 
-    def _report_sync(self):
-        status = self.sync.status
-        if status.stale and status.error and status.error != self.last_sync_error:
-            self.diagnostic({'code': status.error, 'stale': True})
-            self.last_sync_error = status.error
-        elif not status.stale:
-            self.last_sync_error = None
+    def _report_sync(self, changed):
+        targets = self.resources.targets
+        self.log.retain_targets(targets)
+        state = self._config_state()
+        error = self.apply_error or self.sync.status.error
+        if state == 'APPLIED':
+            self.log.transition('CONFIG_APPLY', None)
+        self.log.transition('CONFIG', error, configState=state, targetCount=len(targets))
+        if changed and state == 'APPLIED':
+            self.log.event('CONFIG_SYNCED', targetCount=len(targets),
+                           localCount=sum(t.local for t in targets.values()))
 
     def _remote_probe(self, target):
         try:
@@ -125,7 +131,7 @@ class MonitorRuntime:
             return
         collector = Collector(self.store, replace(self.config, sources=plan.sources),
                               clock=self.clock, monotonic=self.monotonic,
-                              diagnostic=self.diagnostic, geo=self.geo)
+                              diagnostic=self.log.diagnostic, geo=self.geo, on_batch=self.log.batch)
         try:
             collector.prepare_sources()
         except Exception:
@@ -141,7 +147,7 @@ class MonitorRuntime:
                 ResourceStore(self.client), self.config.collector_id,
                 plan.monitor_targets, clock=self.clock,
                 monotonic=self.monotonic, remote_probe_factory=self._remote_probe,
-                local_probe=self.local_probe, diagnostic=self.diagnostic, asynchronous=True)
+                local_probe=self.local_probe, on_sample=self.log.sample, asynchronous=True)
         else:
             self.resources.update_config(plan.monitor_targets)
         self.pending_plan = None
@@ -151,7 +157,6 @@ class MonitorRuntime:
 
     def start(self):
         self.sync.refresh(force=True)
-        self._report_sync()
         try:
             plan = _build_plan(self.config, self.sync.current)
         except MonitorConfigError as exc:
@@ -160,12 +165,15 @@ class MonitorRuntime:
             raise MonitorRuntimeError(exc.code) from None
         self._activate(plan)
         self._publish_status(force=True)
+        self.log.event('REDIS_CONNECTED')
+        self._report_sync(changed=True)
+        self.log.event('SERVICE_STARTED', configState=self._config_state(),
+                       sourceCount=len(self.applied_sources), targetCount=len(self.resources.targets))
 
     def _apply_config_change(self):
         try:
             plan = _build_plan(self.config, self.sync.current)
         except MonitorConfigError as exc:
-            self.diagnostic({'code': exc.code, 'stale': True})
             self.pending_plan = None
             self.apply_error = exc.code
             return
@@ -185,17 +193,29 @@ class MonitorRuntime:
         try:
             self._activate(self.pending_plan)
         except StorageError as exc:
-            if exc.code != 'REDIS_UNAVAILABLE':
-                self.diagnostic({'code': exc.code})
+            self.log.transition('CONFIG_APPLY', exc.code)
             return False
         return True
 
     def tick(self):
+        try:
+            return self._tick()
+        except StorageError as exc:
+            if exc.code == 'REDIS_UNAVAILABLE':
+                self.log.transition('REDIS', exc.code)
+            raise
+        finally:
+            self.log.summary(self._config_state(), len(self.applied_sources), len(self.resources.targets))
+
+    def _tick(self):
+        previous_error = self.apply_error or self.sync.status.error
+        previous_targets = self.resources.targets
         changed = self.sync.refresh(monotonic_now=self.monotonic())
-        self._report_sync()
         if changed:
             self._apply_config_change()
         progress = self._retry_pending()
+        if changed or progress or previous_error != (self.apply_error or self.sync.status.error):
+            self._report_sync(previous_targets != self.resources.targets)
         if self.collector is not None:
             progress = self.collector.tick() or progress
         if self.resources is not None:
@@ -213,13 +233,12 @@ class MonitorRuntime:
                 self.collector.close()
         except Exception as exc:
             failure = exc
-            self.diagnostic({'code': getattr(exc, 'code', 'COLLECTOR_STOPPED')})
+            self.log.diagnostic({'code': exc.code if isinstance(exc, StorageError) else 'COLLECTOR_STOPPED'})
         finally:
             self.collector = None
             if self.resources is not None:
                 if self.resources.inflight:
-                    self.diagnostic({'code': 'RESOURCE_SAMPLING_INTERRUPTED',
-                                     'collectorId': self.config.collector_id})
+                    self.log.diagnostic({'code': 'RESOURCE_SAMPLING_INTERRUPTED'})
                 self.resources.close()
                 self.resources = None
             self.local_signature = None
@@ -259,7 +278,6 @@ def run_monitor(config, once=False):
             except StorageError as exc:
                 if once or exc.code != 'REDIS_UNAVAILABLE':
                     raise
-                diagnostic({'code': exc.code})
                 stop.wait(1)
     finally:
         try:
